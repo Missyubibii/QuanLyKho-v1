@@ -1,0 +1,85 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\PurchaseOrder;
+use App\Models\Supplier;
+use App\Models\Product;
+use App\Models\InventoryMovement;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class PurchaseOrderController extends Controller
+{
+    public function index()
+    {
+        $purchaseOrders = PurchaseOrder::with('supplier')->latest()->paginate(10);
+        return view('admin.purchase-orders.index', compact('purchaseOrders'));
+    }
+
+    public function create()
+    {
+        $suppliers = Supplier::all();
+        $products = Product::all();
+        return view('admin.purchase-orders.partials.create', compact('suppliers', 'products'));
+    }
+
+    public function store(Request $request)
+    {
+        $validated = $request->validate([
+            'supplier_id' => 'required|exists:suppliers,id',
+            'order_date' => 'required|date',
+            'items' => 'required|array|min:1',
+            'items.*.product_id' => 'required|exists:products,id',
+            'items.*.quantity' => 'required|integer|min:1',
+            'items.*.price' => 'required|numeric|min:0',
+        ]);
+
+        DB::transaction(function () use ($validated) {
+            $po = PurchaseOrder::create([
+                'supplier_id' => $validated['supplier_id'],
+                'order_date' => $validated['order_date'],
+            ]);
+
+            $po->items()->createMany($validated['items']);
+        });
+
+        return redirect()->route('admin.purchase-orders.index')->with('success', 'Tạo phiếu nhập kho thành công!');
+    }
+
+    public function show(PurchaseOrder $purchaseOrder)
+    {
+        $purchaseOrder->load('supplier', 'items.product');
+        return view('admin.purchase-orders.partials.show', compact('purchaseOrder'));
+    }
+
+    /**
+     * Logic nhận hàng: Cập nhật tồn kho và ghi lịch sử.
+     */
+    public function receive(PurchaseOrder $purchaseOrder)
+    {
+        if ($purchaseOrder->status !== 'pending') {
+            return back()->with('error', 'Phiếu nhập kho này đã được xử lý.');
+        }
+
+        DB::transaction(function () use ($purchaseOrder) {
+            foreach ($purchaseOrder->items as $item) {
+                // Tăng số lượng tồn kho của sản phẩm
+                $item->product->increment('quantity', $item->quantity);
+
+                // Ghi lại lịch sử nhập kho
+                InventoryMovement::create([
+                    'product_id' => $item->product_id,
+                    'type' => 'in',
+                    'quantity' => $item->quantity,
+                    'reason' => 'Nhập hàng từ PO-' . $purchaseOrder->id,
+                ]);
+            }
+
+            // Cập nhật trạng thái phiếu nhập kho
+            $purchaseOrder->update(['status' => 'completed']);
+        });
+
+        return redirect()->route('admin.purchase-orders.show', $purchaseOrder)->with('success', 'Đã nhận hàng và cập nhật tồn kho!');
+    }
+}
